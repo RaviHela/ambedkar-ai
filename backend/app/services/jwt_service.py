@@ -4,14 +4,14 @@ from jose import jwt
 
 class JWTService:
     def __init__(self):
-        self.secret_key = os.getenv('JWT_SECRET_KEY', 'your-secret-key-change-this')
+        self.secret_key = os.getenv('JWT_SECRET_KEY', 'ambedkar-ai-secret-key')
         self.algorithm = os.getenv('JWT_ALGORITHM', 'HS256')
-        self.expiry_minutes = int(os.getenv('JWT_EXPIRY_MINUTES', '1440'))
+        self.expiry_minutes = int(os.getenv('JWT_EXPIRY_MINUTES', '1440'))  # 24 hours
     
-    def create_token(self, user_id: str, phone_number: str) -> str:
+    def create_token(self, user_id: str, email: str) -> str:
         payload = {
             'sub': user_id,
-            'phone': phone_number,
+            'email': email,
             'exp': datetime.utcnow() + timedelta(minutes=self.expiry_minutes),
             'iat': datetime.utcnow()
         }
@@ -19,7 +19,6 @@ class JWTService:
     
     def verify_token(self, token: str) -> dict:
         try:
-            payload = jwt.decode(token, self.secret_key, algorithms=[self.algorithm])
-            return payload
+            return jwt.decode(token, self.secret_key, algorithms=[self.algorithm])
         except jwt.JWTError:
             return None
