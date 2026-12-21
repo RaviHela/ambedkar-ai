@@ -5,6 +5,7 @@ from typing import List, Optional
 from app.services.chat_service import ChatService
 from app.services.jwt_service import JWTService
 from app.services.rate_limiter import rate_limiter
+from app.config import Config
 from app.api.auth_routes import router as auth_router
 
 router = APIRouter()
@@ -86,14 +87,20 @@ async def get_rate_limits(user: dict = Depends(get_current_user)):
     limits = rate_limiter.get_remaining_limits(user_id)
     return limits
 
+def require_admin(user: dict = Depends(get_current_user)):
+    """Allow only users whose email is listed in ADMIN_EMAILS (comma-separated)."""
+    if (user.get('email') or '').strip().lower() not in Config.ADMIN_EMAILS:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return user
+
 @router.get("/cache/stats")
-async def get_cache_stats(user: dict = Depends(get_current_user)):
+async def get_cache_stats(user: dict = Depends(require_admin)):
     """Get cache statistics"""
     from app.services.cache_service import response_cache
     return response_cache.get_stats()
 
 @router.post("/cache/clear")
-async def clear_cache(user: dict = Depends(get_current_user)):
+async def clear_cache(user: dict = Depends(require_admin)):
     """Clear response cache"""
     from app.services.cache_service import response_cache
     response_cache.clear()

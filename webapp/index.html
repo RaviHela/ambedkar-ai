@@ -666,19 +666,37 @@ async function askQuestion() {
         
         if (data.detail) {
             // Show API error message (like rate limit)
-            document.getElementById('response').innerHTML = `<div style="background: #fff3cd; border-left: 4px solid #ffc107; padding: 15px; border-radius: 5px;">
-                <strong>⚠️ Notice</strong><br>
-                ${data.detail}
-            </div>`;
+            showResponseNotice(typeof data.detail === 'string' ? data.detail : 'Request could not be processed.');
         } else if (data.response) {
-            document.getElementById('response').innerHTML = data.response;
+            // textContent, never innerHTML: the reply is model output and must not be able to inject markup/scripts.
+            // #response uses white-space: pre-wrap, so line breaks render the same.
+            document.getElementById('response').textContent = data.response;
         } else {
-            document.getElementById('response').innerHTML = `<span style="color: red;">Unexpected response from server</span>`;
+            showResponseError('Unexpected response from server');
         }
     } catch (error) {
         document.getElementById('thinkingIndicator').style.display = 'none';
-        document.getElementById('response').innerHTML = `<span style="color: red;">Error: ${error.message}</span>`;
+        showResponseError('Error: ' + error.message);
     }
+}
+
+// Safe renderers for the response box: all dynamic text goes through textContent.
+function showResponseNotice(message) {
+    const box = document.createElement('div');
+    box.style.cssText = 'background: #fff3cd; border-left: 4px solid #ffc107; padding: 15px; border-radius: 5px;';
+    const title = document.createElement('strong');
+    title.textContent = '⚠️ Notice';
+    box.appendChild(title);
+    box.appendChild(document.createElement('br'));
+    box.appendChild(document.createTextNode(message));
+    document.getElementById('response').replaceChildren(box);
+}
+
+function showResponseError(message) {
+    const span = document.createElement('span');
+    span.style.color = 'red';
+    span.textContent = message;
+    document.getElementById('response').replaceChildren(span);
 }
 
 // Voice Input Functionality

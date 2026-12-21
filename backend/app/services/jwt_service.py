@@ -1,12 +1,17 @@
-import os
 from datetime import datetime, timedelta
 from jose import jwt
+from app.config import Config  # importing Config also loads backend/.env
 
 class JWTService:
     def __init__(self):
-        self.secret_key = os.getenv('JWT_SECRET_KEY', 'ambedkar-ai-secret-key')
-        self.algorithm = os.getenv('JWT_ALGORITHM', 'HS256')
-        self.expiry_minutes = int(os.getenv('JWT_EXPIRY_MINUTES', '1440'))  # 24 hours
+        self.secret_key = Config.JWT_SECRET_KEY
+        if len(self.secret_key) < Config.JWT_MIN_SECRET_LENGTH:
+            raise RuntimeError(
+                f"JWT_SECRET_KEY must be set in backend/.env to a random value of at least "
+                f"{Config.JWT_MIN_SECRET_LENGTH} characters. Generate one with: openssl rand -hex 32"
+            )
+        self.algorithm = Config.JWT_ALGORITHM
+        self.expiry_minutes = Config.JWT_EXPIRY_MINUTES  # default 24 hours
     
     def create_token(self, user_id: str, email: str) -> str:
         payload = {

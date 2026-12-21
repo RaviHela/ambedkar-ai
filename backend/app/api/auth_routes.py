@@ -19,7 +19,13 @@ async def send_otp(request: SendOTPRequest, req: Request):
     existing_user = otp_service.get_user_by_identifier(request.email)
     if existing_user:
         raise HTTPException(status_code=400, detail="User already exists")
-    
+
+    # Without this, re-calling send-otp would issue a fresh code (and a fresh attempt
+    # budget) on every request, defeating the per-code attempt limit.
+    wait = otp_service.seconds_until_resend(request.email)
+    if wait > 0:
+        raise HTTPException(status_code=429, detail=f"Please wait {wait} seconds before requesting another code")
+
     client_ip = geo_service.get_client_ip(req)
     location = await geo_service.get_location_from_ip(client_ip)
     detected_pincode = location.get('pincode', '') if location else ''
@@ -52,10 +58,14 @@ async def resend_otp(request: ResendOTPRequest):
 
 @router.post("/verify-otp-only")
 async def verify_otp_only(request: VerifyOTPOnlyRequest):
-    is_valid = otp_service.verify_otp(request.email, request.otp)
-    if not is_valid:
-        raise HTTPException(status_code=400, detail="Invalid or expired OTP")
-    
+    result = otp_service.verify_otp(request.email, request.otp)
+    if result == otp_service.OTP_LOCKED:
+        raise HTTPException(status_code=429, detail="Too many incorrect attempts. Please request a new code.")
+    if result == otp_service.OTP_EXPIRED:
+        raise HTTPException(status_code=400, detail="This code has expired. Please request a new code.")
+    if result != otp_service.OTP_OK:
+        raise HTTPException(status_code=400, detail="Invalid code. Please check and try again.")
+
     otp_service.mark_otp_verified(request.email)
     return {"message": "OTP verified successfully"}
 

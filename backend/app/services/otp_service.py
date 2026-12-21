@@ -1,4 +1,5 @@
-import random
+import secrets
+import hmac
 import boto3
 import hashlib
 import binascii
@@ -8,6 +9,14 @@ from typing import Dict, Optional
 from app.services.email_service import EmailService
 
 class OTPService:
+    # verify_otp() results
+    OTP_OK = "ok"
+    OTP_INVALID = "invalid"
+    OTP_EXPIRED = "expired"
+    OTP_LOCKED = "locked"
+
+    MAX_OTP_ATTEMPTS = 5
+
     def __init__(self):
         self.otp_store = {}
         self.temp_registration_store = {}
@@ -42,17 +51,25 @@ class OTPService:
             salt_hex, key_hex = stored_password.split(':')
             salt = binascii.unhexlify(salt_hex)
             key = hashlib.pbkdf2_hmac('sha256', provided_password.encode('utf-8'), salt, 100000)
-            return binascii.hexlify(key).decode() == key_hex
-        except:
+            return hmac.compare_digest(binascii.hexlify(key).decode(), key_hex)
+        except Exception:
             return False
-    
+
     def generate_otp(self) -> str:
-        return f"{random.randint(100000, 999999)}"
-    
+        return f"{100000 + secrets.randbelow(900000)}"
+
+    def seconds_until_resend(self, email: str) -> int:
+        """Seconds the caller must wait before another code can be sent to this email (0 = can send now)."""
+        stored = self.otp_store.get(email)
+        if not stored or not stored.get('last_sent'):
+            return 0
+        elapsed = (datetime.now() - stored['last_sent']).total_seconds()
+        return max(0, int(self.resend_cooldown_seconds - elapsed + 0.999))
+
     def send_otp(self, email: str, first_name: str, last_name: str, phone_number: str, pincode: str = "", date_of_birth: str = "") -> bool:
         otp = self.generate_otp()
         now = datetime.now()
-        
+
         self.otp_store[email] = {
             'otp': otp,
             'expires_at': now + timedelta(minutes=self.otp_expiry_minutes),
@@ -70,48 +87,58 @@ class OTPService:
         }
         
         sent = self.email_service.send_otp(email, otp)
-        print(f"📧 OTP for {email}: {otp}")
-        print(f"📝 Registration data: {first_name} {last_name}, Phone: {phone_number}")
-        
+        # Never log the code itself: anyone with log access could complete someone else's sign-up.
+        print(f"📧 OTP sent to {email} (delivered={sent})")
+
         return sent
-    
+
     def resend_otp(self, email: str) -> bool:
         stored = self.otp_store.get(email)
         if not stored:
             return False
-        
-        now = datetime.now()
-        last_sent = stored.get('last_sent')
-        
-        if last_sent and (now - last_sent).total_seconds() < self.resend_cooldown_seconds:
+
+        if self.seconds_until_resend(email) > 0:
             return False
-        
+
+        # A fresh code gets a fresh attempt budget; the resend cooldown caps guesses
+        # at MAX_OTP_ATTEMPTS per cooldown window.
+        now = datetime.now()
         new_otp = self.generate_otp()
         self.otp_store[email] = {
             'otp': new_otp,
             'expires_at': now + timedelta(minutes=self.otp_expiry_minutes),
             'last_sent': now,
-            'attempts': stored.get('attempts', 0),
+            'attempts': 0,
             'verified': False
         }
-        
+
         self.email_service.send_otp(email, new_otp)
-        print(f"📧 Resent email OTP for {email}: {new_otp}")
+        print(f"📧 OTP resent to {email}")
         return True
-    
-    def verify_otp(self, email: str, otp: str) -> bool:
+
+    def verify_otp(self, email: str, otp: str) -> str:
+        """Check a code. Returns one of OTP_OK, OTP_INVALID, OTP_EXPIRED, OTP_LOCKED.
+
+        After MAX_OTP_ATTEMPTS wrong guesses the code is burned and a new one must be requested.
+        """
         stored = self.otp_store.get(email)
         if not stored:
-            return False
-        
-        stored['attempts'] = stored.get('attempts', 0) + 1
-        
-        if stored['otp'] != otp:
-            return False
+            return self.OTP_INVALID
+        if stored.get('locked'):
+            return self.OTP_LOCKED
         if datetime.now() > stored['expires_at']:
-            return False
-        
-        return True
+            return self.OTP_EXPIRED
+
+        stored['attempts'] = stored.get('attempts', 0) + 1
+
+        if hmac.compare_digest(stored['otp'], str(otp)):
+            return self.OTP_OK
+
+        if stored['attempts'] >= self.MAX_OTP_ATTEMPTS:
+            stored['locked'] = True
+            print(f"🔒 OTP locked for {email} after {stored['attempts']} wrong attempts")
+            return self.OTP_LOCKED
+        return self.OTP_INVALID
     
     def mark_otp_verified(self, email: str):
         if email in self.otp_store:
