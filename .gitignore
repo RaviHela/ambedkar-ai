@@ -1,29 +1,43 @@
+# --- Secrets: never commit these ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+*accessKeys*.csv
+*credentials*.csv
+*_token
+github_token
+*.secret
+.aws/
+
+# --- Python ---
 venv/
+.venv/
 __pycache__/
 *.pyc
-.env
+
+# --- Data and generated artifacts ---
 chroma_db/
+backend/data/
 data/raw/*.pdf
 data/processed/
-.DS_Store
-*.log
-
-# Large files to exclude
+*.tar.gz
 *.pdf
 *.mp4
 *.mp3
-chroma_db/
 docs/*.pdf
 create_documentation.py
-*.tar.gz
-backend/chroma_db_*.tar.gz
-._*
-*.DS_Store
-._*
-*.DS_Store
-._*
-*.DS_Store
-ambedkar-ai-app_accessKeys.csv
+
+# --- Backups and scratch files ---
+*.bak
 *.backup*
-*.backup_constitution
-backend/data/
+quickref_codes.py
+
+# --- OS / editor ---
+.DS_Store
+._*
+*.log
