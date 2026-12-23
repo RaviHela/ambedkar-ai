@@ -1,0 +1,324 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Start guard for the Ambedkar AI server. Re-checks the daily 08:00 IST start done by the
+  Systems Manager Quick Setup scheduler, retries it, falls back to other arm64 instance
+  types when the AZ has no capacity, reverts the type at the nightly stop, and emails alerts.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    why: >-
+      On 2026-12-14 and 2026-12-23 the 08:00 start failed with InsufficientInstanceCapacity
+      and the Quick Setup automation still reported Success, so the site stayed down silently.
+      This stack sits beside Quick Setup (it does not replace it).
+    must:
+      - Fallback types must be arm64 (Graviton) and offered in the instance's AZ; a stopped
+        EBS-backed instance cannot change AZ.
+      - Only act while the Quick Setup change calendar is OPEN, so manual stops outside
+        scheduled hours are respected.
+
+Parameters:
+  InstanceId:
+    Type: AWS::EC2::Instance::Id
+    Description: Instance to guard.
+  PrimaryType:
+    Type: String
+    Default: t4g.medium
+    Description: Normal instance type; restored at the nightly stop.
+  FallbackTypes:
+    Type: String
+    Default: m7g.medium,t4g.large,m6g.large,m7g.large
+    AllowedPattern: "^[a-z0-9]+\\.[a-z0-9]+(,[a-z0-9]+\\.[a-z0-9]+)*$"
+    Description: Comma-separated arm64 types to try in order when PrimaryType has no capacity.
+  CalendarName:
+    Type: String
+    Default: AWSQuickSetup-ChangeCalendar-wncrd
+    Description: Quick Setup change calendar; OPEN means the server should be running.
+  AlertEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Email address for alerts (AWS sends a confirmation email).
+
+Resources:
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          Not KMS-encrypted on purpose: CloudWatch alarms cannot publish to a topic encrypted
+          with the AWS managed aws/sns key, and messages hold only instance state.
+    Properties:
+      DisplayName: Ambedkar AI server alerts
+
+  AlertsSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  GuardLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-start-guard"
+      RetentionInDays: 30
+
+  GuardRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: start-guard
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: DescribeHasNoResourceLevelPermissions
+                Effect: Allow
+                Action: ec2:DescribeInstances
+                Resource: "*"
+              - Sid: StartAndResizeThisInstanceOnly
+                Effect: Allow
+                Action:
+                  - ec2:StartInstances
+                  - ec2:ModifyInstanceAttribute
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}"
+              - Effect: Allow
+                Action: ssm:GetCalendarState
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${CalendarName}"
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertsTopic
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt GuardLogGroup.Arn
+
+  GuardFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        must:
+          - Inline code must stay under 4096 bytes (ZipFile limit).
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-start-guard"
+      Description: Retry the scheduled server start with fallback instance types; revert type at night.
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      Timeout: 900
+      MemorySize: 128
+      Role: !GetAtt GuardRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref GuardLogGroup
+      Environment:
+        Variables:
+          INSTANCE_ID: !Ref InstanceId
+          PRIMARY_TYPE: !Ref PrimaryType
+          FALLBACK_TYPES: !Ref FallbackTypes
+          CALENDAR_NAME: !Ref CalendarName
+          TOPIC_ARN: !Ref AlertsTopic
+      Code:
+        ZipFile: |
+          import os, time, boto3
+          from botocore.exceptions import ClientError
+
+          ec2, ssm, sns = boto3.client("ec2"), boto3.client("ssm"), boto3.client("sns")
+          IID = os.environ["INSTANCE_ID"]
+          PRIMARY = os.environ["PRIMARY_TYPE"]
+          FALLBACKS = [t for t in os.environ["FALLBACK_TYPES"].split(",") if t]
+          CAL, TOPIC = os.environ["CALENDAR_NAME"], os.environ["TOPIC_ARN"]
+          PRIMARY_TRIES, RETRY_SLEEP, BOOT_WAIT = 3, 20, 180
+
+          def notify(subject, msg):
+              print(f"{subject}: {msg}")
+              sns.publish(TopicArn=TOPIC, Subject=subject[:100], Message=msg)
+
+          def describe():
+              i = ec2.describe_instances(InstanceIds=[IID])["Reservations"][0]["Instances"][0]
+              return i["State"]["Name"], i["InstanceType"]
+
+          def calendar_open():
+              return ssm.get_calendar_state(CalendarNames=[CAL])["State"] == "OPEN"
+
+          def set_type(t):
+              ec2.modify_instance_attribute(InstanceId=IID, InstanceType={"Value": t})
+
+          def start():
+              """True once running; False if AWS had no capacity for the current type."""
+              try:
+                  ec2.start_instances(InstanceIds=[IID])
+              except ClientError as e:
+                  if e.response["Error"]["Code"].endswith("InsufficientInstanceCapacity"):
+                      return False
+                  raise
+              deadline = time.time() + BOOT_WAIT
+              while time.time() < deadline:
+                  state, _ = describe()
+                  if state == "running":
+                      return True
+                  if state == "stopped":  # capacity can also fail after 'pending'
+                      return False
+                  time.sleep(5)
+              raise RuntimeError(f"{IID} not running after {BOOT_WAIT}s (state {state})")
+
+          def revert(state, itype):
+              # Nightly stop only: the calendar is CLOSED. Daytime stops are left alone.
+              if state == "stopped" and itype != PRIMARY and not calendar_open():
+                  set_type(PRIMARY)
+                  notify("Server type reverted", f"{IID} stopped; type {itype} -> {PRIMARY}.")
+
+          def handler(event, context):
+              state, itype = describe()
+              if event.get("source") == "aws.ec2":
+                  return revert(state, itype)
+              if state in ("running", "pending"):
+                  return f"ok: {state}"
+              if state != "stopped" or not calendar_open():
+                  return f"skip: state={state}"
+              for n, t in enumerate([PRIMARY] * PRIMARY_TRIES + FALLBACKS):
+                  if t != itype:
+                      set_type(t)
+                      itype = t
+                  if start():
+                      extra = "" if t == PRIMARY else (
+                          f" No {PRIMARY} capacity, so it runs as {t} today and is"
+                          f" switched back to {PRIMARY} at the nightly stop.")
+                      notify("Server started late", f"{IID} was stopped during scheduled"
+                             f" hours; started it as {t} after {n + 1} attempt(s).{extra}")
+                      return f"started as {t}"
+                  if t == PRIMARY:
+                      time.sleep(RETRY_SLEEP)
+              set_type(PRIMARY)
+              msg = f"{IID}: no capacity for {PRIMARY} or {', '.join(FALLBACKS)}."
+              if event.get("final"):
+                  notify("Server is DOWN", msg + " No more automatic retries today.")
+              else:
+                  print(msg + " Will retry at the next check.")
+              return "failed"
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: invoke-start-guard
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt GuardFunction.Arn
+
+  Check0810:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Description: Start guard check 08:10 IST
+      ScheduleExpression: cron(10 8 * * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: !GetAtt GuardFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"final": false}'
+        RetryPolicy: { MaximumRetryAttempts: 0 }
+
+  Check0830:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Description: Start guard check 08:30 IST
+      ScheduleExpression: cron(30 8 * * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: !GetAtt GuardFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"final": false}'
+        RetryPolicy: { MaximumRetryAttempts: 0 }
+
+  Check0900:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Description: Start guard check 09:00 IST
+      ScheduleExpression: cron(0 9 * * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: !GetAtt GuardFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"final": false}'
+        RetryPolicy: { MaximumRetryAttempts: 0 }
+
+  Check1000Final:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Description: Start guard final check 10:00 IST (emails if still down)
+      ScheduleExpression: cron(0 10 * * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: !GetAtt GuardFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"final": true}'
+        RetryPolicy: { MaximumRetryAttempts: 0 }
+
+  StoppedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Revert the instance type when the server stops at night
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [EC2 Instance State-change Notification]
+        detail:
+          instance-id: [!Ref InstanceId]
+          state: [stopped]
+      Targets:
+        - Id: start-guard
+          Arn: !GetAtt GuardFunction.Arn
+
+  StoppedRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GuardFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt StoppedRule.Arn
+      SourceAccount: !Ref AWS::AccountId
+
+  GuardErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The server start guard itself failed; check its logs.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref GuardFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+Outputs:
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic
+  GuardFunctionName:
+    Value: !Ref GuardFunction
