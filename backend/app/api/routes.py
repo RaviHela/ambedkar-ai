@@ -6,14 +6,12 @@ from app.services.chat_service import ChatService
 from app.services.jwt_service import JWTService
 from app.services.rate_limiter import rate_limiter
 from app.config import Config
-from app.api.auth_routes import router as auth_router
 
+# Auth routes are mounted once, at /api/v1/auth, in main.py.
 router = APIRouter()
 chat_service = ChatService()
 jwt_service = JWTService()
 security = HTTPBearer()
-
-router.include_router(auth_router)
 
 class ChatRequest(BaseModel):
     question: str

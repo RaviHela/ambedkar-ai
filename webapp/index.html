@@ -307,6 +307,10 @@ const API_URL = "";
 let currentLanguage = 'en';
 let authToken = localStorage.getItem('authToken');
 let registrationData = {};
+// One conversation per page visit: follow-up questions are sent with the recent exchanges.
+const MAX_HISTORY_MESSAGES = 10;
+let sessionId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : 'web_' + Date.now();
+let chatHistory = [];
 
 document.getElementById('authModal').style.display = 'flex';
 
@@ -631,6 +635,7 @@ async function fetchUserInfo() {
 function logout() {
     localStorage.removeItem('authToken');
     authToken = null;
+    chatHistory = [];
     document.getElementById('authModal').style.display = 'flex';
     document.getElementById('userInfo').classList.add('hidden');
     document.getElementById('loginIdentifier').value = '';
@@ -652,7 +657,12 @@ async function askQuestion() {
         const response = await fetch(`${API_URL}/api/v1/chat`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${authToken}` },
-            body: JSON.stringify({ question: question, session_id: "web_" + Date.now(), language: currentLanguage })
+            body: JSON.stringify({
+                question: question,
+                session_id: sessionId,
+                language: currentLanguage,
+                history: chatHistory.slice(-MAX_HISTORY_MESSAGES)
+            })
         });
         
         const data = await response.json();
@@ -671,6 +681,8 @@ async function askQuestion() {
             // textContent, never innerHTML: the reply is model output and must not be able to inject markup/scripts.
             // #response uses white-space: pre-wrap, so line breaks render the same.
             document.getElementById('response').textContent = data.response;
+            chatHistory.push({ role: 'user', content: question }, { role: 'assistant', content: data.response });
+            chatHistory = chatHistory.slice(-MAX_HISTORY_MESSAGES);
         } else {
             showResponseError('Unexpected response from server');
         }
