@@ -6,6 +6,8 @@ load_dotenv()
 class Config:
     AWS_REGION = os.getenv("AWS_REGION", "ap-south-1")
     ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+    # Claude model. Overridable from .env so a future model retirement is a config change.
+    CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
     OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
     
     # AWS credentials for DynamoDB

@@ -165,10 +165,18 @@ class ChatService:
                 "session_id": session_id
             }
         
+        response_text = None
         if self.claude_client:
             response_text = self._get_claude_response(question, context, sources, language, history)
-        else:
-            response_text = "Claude API not available. Please check your API key."
+        if response_text is None:
+            # Say plainly that answering failed, and never cache it: a cached failure
+            # would keep being served for that question until the next restart.
+            return {
+                "response": self.UNAVAILABLE_MESSAGE,
+                "sources": [],
+                "disclaimer": True,
+                "session_id": session_id
+            }
 
         # Add source footnote
         footnote = self._get_footnote(sources, language)
@@ -195,8 +203,11 @@ class ChatService:
         else:
             return "\n\n---\n📚 **Sources:**\n" + "\n".join([f"- {v}" for v in sources]) + "\n\n*AI response based on Dr. Ambedkar's writings and the Constitution of India.*"
     
+    UNAVAILABLE_MESSAGE = "Sorry, I can't answer right now. Please try again in a few minutes."
+
     def _get_claude_response(self, question: str, context: str, sources: list, language: str,
-                             history: Optional[List[Dict]] = None) -> str:
+                             history: Optional[List[Dict]] = None) -> Optional[str]:
+        """Return Claude's answer, or None if the call failed or produced no usable answer."""
         try:
             lang_instruction = "Respond in English."
             if language == "hi":
@@ -208,7 +219,7 @@ class ChatService:
 {lang_instruction}
 Base your answers on the provided context from my writings and the Constitution of India.
 When referencing the Constitution, say "In the Constitution I helped draft, Article X states..."
-Be direct, authoritative, and conversational."""
+Be direct, authoritative, and conversational. Keep each answer under about 500 words."""
             
             user_prompt = f"""Context from my writings and the Constitution:
 {context}
@@ -217,17 +228,31 @@ Question: {question}
 
 Answer directly as Dr. B.R. Ambedkar:"""
             
-            response = self.claude_client.messages.create(
-                model="claude-sonnet-4-5-20250929",
-                max_tokens=800,
-                temperature=0.7,
+            # Claude Sonnet 5.5: sampling parameters such as temperature are rejected, and
+            # thinking is on by default. Low effort suits chat (it skips thinking on most
+            # simple questions); max_tokens leaves room for thinking plus a ~500-word answer.
+            # Server-side fallback re-runs a declined request on another model.
+            response = self.claude_client.beta.messages.create(
+                model=Config.CLAUDE_MODEL,
+                max_tokens=4000,
+                output_config={"effort": "low"},
                 system=system_prompt,
-                messages=list(history or []) + [{"role": "user", "content": user_prompt}]
+                messages=list(history or []) + [{"role": "user", "content": user_prompt}],
+                betas=["server-side-fallback-2026-07-01"],
+                extra_body={"fallbacks": "default"},
             )
-            return response.content[0].text
+            if response.stop_reason == "refusal":
+                category = getattr(response.stop_details, "category", None)
+                print(f"Claude declined (category={category}, request_id={response._request_id})")
+                return None
+            if response.stop_reason == "max_tokens":
+                print(f"Claude hit max_tokens (request_id={response._request_id})")
+            # A thinking block can come first, so read text blocks by type, not position.
+            text = "".join(b.text for b in response.content if b.type == "text").strip()
+            return text or None
         except Exception as e:
             print(f"Claude API error: {e}")
-            return f"Based on my writings: {context[:300]}"
+            return None
     
     def get_sample_questions(self, language: str = "en") -> List[str]:
         if language == "hi":
